@@ -84,7 +84,7 @@
 | 저장소 | 역할 | 스택(제안) |
 |---|---|---|
 | `travel-reel-docs` | 기획·결정·시안·API 계약 | Markdown |
-| `travel-reel-web` | PWA(지도·릴 플레이어·번들 파서·업로더·공유 뷰어) | React + TypeScript + Vite, MapLibre GL JS, Playwright, MSW(목 API) |
+| `travel-reel-web` | PWA(지도·마커 팝업 박스(넘기기 렌더러)·번들 파서·업로더·공유 뷰어) | React + TypeScript + Vite, MapLibre GL JS, Playwright, MSW(목 API) |
 | `travel-reel-server` | API, 이미지 워커(같은 바이너리 또는 별도 실행), 번들 조립, 마이그레이션 | **Rust + axum + tokio + sqlx**, PostgreSQL/PostGIS, `libvips` 크레이트, 잡 큐(Postgres `SKIP LOCKED`) |
 | (필요 시) `travel-reel-infra` | IaC, CI/CD | 규모가 작아 초기에는 server 저장소에 포함 |
 
