@@ -35,41 +35,48 @@
 
 | 방식 | 장점 | 단점 |
 |---|---|---|
-| **사전 생성 파생본 + R2 + CDN** (추천) | 요청 시 지연 없음, 비용 예측 가능, 예산 검사 용이 | 저장 객체 수 증가(사진당 8개), 새 크기 추가 시 일괄 재생성 필요 |
+| **사전 생성 파생본 + 장소별 번들 + R2 + CDN** (추천) | 요청 시 지연 없음, 비용 예측 가능, 예산 검사 용이, 번들로 요청·캐시 키 최소화 | 저장 객체 증가(사진당 파생본 4개 + 장소당 번들 4개), 새 크기 추가 시 일괄 재생성, 사진 변경 시 번들 재생성 필요([08](08-image-bundle.md))
 | 온디맨드 리사이저(Cloudflare Images/Image Transformations, imgproxy 등) | 크기·포맷 유연, 저장 단순 | 첫 요청 지연(콜드), 고유 변환 수 과금(Cloudflare: 월 5,000 고유 변환 포함, 초과 $0.50/1,000 — 공식 문서) , 릴 재생 첫 프레임 지연 위험 |
 
-**추천**: 핵심 4종(`thumb`/`reel`/`reel-lite`/`full`)은 **사전 생성**, 특수 크기(OG 이미지, 공유 카드)만 온디맨드. 객체 스토리지는 **Cloudflare R2**(이그레스 무료, 저장 $0.015/GB·월, 무료 10GB·월 — 공식 요금표). S3 + CloudFront 는 이그레스 비용이 커서 후순위.
+**추천**: 핵심 4종(`thumb`/`reel`/`lite`/`full`, MVP 는 WebP)은 **사전 생성**하고 클라이언트는 장소·티어별 **`TRB1` 번들**을 받습니다. 특수 크기(OG 이미지, 공유 카드)만 온디맨드. 객체 스토리지는 **Cloudflare R2**(이그레스 무료, 저장 $0.015/GB·월, 무료 10GB·월 — 공식 요금표). S3 + CloudFront 는 이그레스 비용이 커서 후순위. 변환·번들 상세는 [08](08-image-bundle.md).
 
 ## 5.4 전체 구성
 
 ```
 [PWA (React+Vite)]  ──(JSON)──▶ [API 서버] ──▶ [Postgres + PostGIS]
-   │  ▲                           │  └─ 큐(잡) ─▶ [이미지 워커: sharp/libvips, AVIF/WebP]
-   │  └──(이미지, 타일)── CDN ◀── R2 (originals-upload / derivatives / tiles.pmtiles)
+   │  ▲                           │  └─ 잡 테이블(SKIP LOCKED) ─▶ [워커(Rust, 같은 바이너리): libvips 파생본 · 번들 조립]
+   │  └──(번들, 타일)── CDN ◀── R2 (uploads / derivatives / bundles / tiles.pmtiles)
    └──(프리사인 PUT/멀티파트)──────▶ R2
 ```
 
-- 업로드는 **프리사인 URL 로 R2 에 직접 전송**(API 서버 대역폭 우회). 완료 콜백 → 큐 → 워커가 파생본 생성 → DB 상태 `ready`.
-- 서버: **TypeScript(Node, Fastify) + sharp** 를 추천(libvips 바인딩이 가장 성숙, 웹과 타입 공유). Rust 등 다른 선택은 팀 선호에 따름(질문 참조). 큐는 Postgres 기반(`pg-boss`/SKIP LOCKED)으로 시작해 Redis 의존을 피합니다.
-- 인증: JWT 액세스 + 리프레시(HttpOnly 쿠키), 소셜 로그인(카카오·Apple·Google 중 질문 참조).
+- 업로드는 **프리사인 URL 로 R2 에 직접 전송**(API 서버 대역폭 우회). 완료 콜백 → 잡 → 워커가 검증·파생본 생성 → DB 상태 `ready` → 장소 번들 재생성 잡(디바운스 30초).
+- **서버: Rust + axum + PostgreSQL(PostGIS)** (2026-12-16 CEO 결정). 비동기 런타임 `tokio`, DB 접근 `sqlx`(컴파일 타임 쿼리 검증), S3 호환 R2 접근 AWS SDK for Rust 또는 `object_store`, OpenAPI 는 `utoipa`. (크레이트 버전·유지 상태는 저장소 생성 시 재확인 — 아래 크레이트 표만 이번에 확인)
+- **이미지 변환: `libvips` 크레이트**(olxgroup-oss/libvips-rust-bindings, v2.3.0, 2026-06-19 갱신)로 검증·리사이즈·WebP 인코딩. 클라이언트가 이미 2048px WebP/JPEG 로 리사이즈해 올리므로 서버는 검증과 소형 파생본만 만듭니다. 대안·근거·AVIF 보류 이유는 [08](08-image-bundle.md) 8.6절.
+- **잡 큐: Postgres 테이블 + `FOR UPDATE SKIP LOCKED` 직접 구현(MVP 추천)**. 이유: 번들 재생성에 필요한 **디바운스(`run_at` 뒤로 밀기)** 와 **중복 병합(`dedupe_key` 유니크 + `ON CONFLICT DO UPDATE`)** 을 SQL 몇 줄로 정확히 제어할 수 있고 외부 의존이 없습니다. 크레이트 후보 점검(crates.io, 2026-12-16): **`apalis-postgres` v1.2.0, 2026-11-22 갱신, 최근 다운로드 약 20만**(유지 중, 저장소 apalis-dev/apalis-postgres) → 직접 구현이 부담이 되면 채택 가능(디바운스·중복 병합 지원 여부는 **미확인**), **`sqlxmq` v0.6.0 은 2025-05-25 이후 릴리스 없음**(약 1년 7개월) → 비추천.
+  ```
+  job(id, kind, dedupe_key UNIQUE, payload jsonb, run_at, attempts, locked_until, state)
+  -- 획득: SELECT … WHERE state='ready' AND run_at<=now() ORDER BY run_at FOR UPDATE SKIP LOCKED LIMIT n
+  -- 디바운스: INSERT … ON CONFLICT (dedupe_key) DO UPDATE SET run_at = now()+30s WHERE job.state='ready'
+  ```
+- 인증: 액세스 토큰 + 리프레시(HttpOnly 쿠키), 소셜 로그인 **카카오 + 네이버 + 구글**(Apple 제외, 2026-12-16 결정). 각 사업자의 OAuth/OIDC 사양·심사 조건은 구현 전 확인(미검증). iOS PWA 에서 Apple 로그인이 없어도 스토어 정책 문제는 없으나, **네이티브 앱으로 전환 시 타 소셜 로그인 제공 앱의 Apple 로그인 요구 가능성**을 그때 재검토합니다(미검증).
 - 관측: 구조화 로그, RUM 수집 엔드포인트, 이미지 잡 지표.
 
 ## 5.5 비용 대략 추정 (소규모, 가정 명시)
 
-가정: 월간 활성 사용자 **1,000명**, 1인당 누적 500장, 사진당 파생본 합계(AVIF+WebP 8종) ≈ **1.2MB**, 월 재생 트래픽 사용자당 20릴 × 2MB.
+가정: 월간 활성 사용자 **1,000명**, 1인당 누적 500장, 사진당 저장 합계(WebP `thumb` 18 + `lite` 40 + `reel` 80 + `full` 350KB + 장소 번들 사본 약 120KB) ≈ **0.6MB**, 월 재생 트래픽 사용자당 20릴 × 1.6~3.2MB.
 
 | 항목 | 계산 | 월 비용(추정) |
 |---|---|---|
-| R2 저장 | 500,000장 × 1.2MB ≈ 600GB × $0.015 | **≈ $9** (무료 10GB 차감 시 약 $8.9) |
+| R2 저장 | 500,000장 × 0.6MB ≈ 300GB × $0.015 | **≈ $4.5** (무료 10GB 차감 시 약 $4.4) |
 | R2 이그레스 | 무료 | $0 |
 | R2 요청 | 업로드 Class A 수백만 건/월 초과분 $4.5/백만, 재생 Class B 10M 무료 초과분 $0.36/백만 (CDN 캐시 적중 시 대부분 R2 미도달) | $0–10 |
 | 서버·DB·워커 | VPS 2vCPU/4GB 1~2대 + 관리형 DB 소형 | $20–60 |
 | 타일(PMTiles on R2) | 저장 수 GB + 요청 | < $5 |
 | 도메인·모니터링 | | $5–20 |
-| **합계** | | **≈ $40–110 / 월** |
+| **합계** | | **≈ $35–100 / 월** |
 
 - CDN 은 Cloudflare 무료/Pro($20/월) 플랜 범위 내(이미지 트래픽 약관 확인 필요 — 미검증: 영상·대용량 비HTML 콘텐츠 제한 조항).
-- 규모가 10배(10,000 MAU)여도 저장비가 주된 변수이며 선형 증가(≈ $90) → **원본 미보관·파생본 최소화**가 비용에도 중요합니다.
+- 규모가 10배(10,000 MAU)여도 저장비가 주된 변수이며 선형 증가(≈ $45) → **원본 미보관·파생본 최소화**가 비용에도 중요합니다. 번들은 파생본의 사본이지만 저장비 증가는 월 $1 안팎입니다([08](08-image-bundle.md) 8.5절).
 - 위 수치는 계획용 추정이며 실제 사진 용량·이미지당 파생본 크기 측정 후 갱신합니다.
 
 ## 5.6 저장소 분리 제안
@@ -77,8 +84,8 @@
 | 저장소 | 역할 | 스택(제안) |
 |---|---|---|
 | `travel-reel-docs` | 기획·결정·시안·API 계약 | Markdown |
-| `travel-reel-web` | PWA(지도·릴 플레이어·업로더·공유 뷰어) | React + TypeScript + Vite, MapLibre GL JS, Playwright, MSW(목 API) |
-| `travel-reel-server` | API, 이미지 워커, 마이그레이션 | TypeScript + Fastify, Postgres/PostGIS, sharp |
+| `travel-reel-web` | PWA(지도·릴 플레이어·번들 파서·업로더·공유 뷰어) | React + TypeScript + Vite, MapLibre GL JS, Playwright, MSW(목 API) |
+| `travel-reel-server` | API, 이미지 워커(같은 바이너리 또는 별도 실행), 번들 조립, 마이그레이션 | **Rust + axum + tokio + sqlx**, PostgreSQL/PostGIS, `libvips` 크레이트, 잡 큐(Postgres `SKIP LOCKED`) |
 | (필요 시) `travel-reel-infra` | IaC, CI/CD | 규모가 작아 초기에는 server 저장소에 포함 |
 
-공유 패키지(API 타입, 릴 곡선 로직)는 OpenAPI 스키마에서 타입을 생성해 중복 저장소 없이 해결합니다. 스택 확정은 CEO 답변 후 저장소를 생성합니다.
+공유 계약(API 타입, `TRB1` 번들 포맷 명세, 릴 곡선 로직)은 OpenAPI 스키마(`utoipa` 로 서버에서 생성)와 이 저장소의 명세 문서로 관리하고, 웹은 스키마에서 타입을 생성합니다. 번들 포맷은 서버(조립)와 웹(파서)이 어긋나지 않도록 **테스트 벡터(샘플 번들 파일)** 를 문서 저장소에 두는 것을 제안합니다. 스택은 2026-12-16 CEO 결정으로 확정되었으므로 저장소 생성은 Stage 0 이후 진행합니다.
